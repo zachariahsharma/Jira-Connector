@@ -7,7 +7,9 @@ people and the BOM uploader attach:
 - "<PN>.step" / "<PN>.stp"           3D model (preferred when present)
 - "<PN>.dxf"                          profile (BOM uploader puts it on layer PROFILE)
 - "<PN>_POCKET_<depth>.dxf"           pockets <depth> inches deep, merged into the profile
-- "<PN>_FRONT.dxf", "_TOP", ...       view exports; the largest view is the plate face
+- "<PN>_FRONT.dxf", "_TOP", ...       view exports; the largest view is the plate face.
+                                      If several views show holes or curves the part is
+                                      not flat (a block or tube) and needs a STEP instead.
 - several unrelated DXFs              several parts on one ticket (e.g. flat patterns)
 """
 
@@ -65,6 +67,16 @@ def outline_area(content):
     return (max(xs) - min(xs)) * (max(ys) - min(ys))
 
 
+def has_features(content):
+    """True if a DXF draws anything besides straight lines (holes, arcs, curves)."""
+    try:
+        _, body, _ = split_entities(content.decode("latin-1"))
+    except ValueError:
+        return False
+    kinds = {body[i + 1].strip().upper() for i in range(0, len(body) - 1, 2) if body[i].strip() == "0"}
+    return bool(kinds - {"LINE"})
+
+
 def relayer(body, layer):
     out = list(body)
     for i in range(0, len(out) - 1, 2):
@@ -103,7 +115,12 @@ def choose_part_files(files):
     for base, group in sorted(groups.items()):
         name = group.get("profile")
         if name is None and group.get("views"):
-            # A plate's face view has the largest outline; edge views are thin strips.
+            # A plate's edge views are plain rectangles; features on two views mean
+            # a 3D part that a single extruded outline cannot represent.
+            if sum(has_features(files[n]) for n in group["views"]) > 1:
+                print(f"{base}: holes on more than one view; attach a STEP for this part.")
+                continue
+            # The face view has the largest outline; edge views are thin strips.
             name = max(group["views"], key=lambda n: outline_area(files[n]))
         if name is None:
             continue  # pocket files with no profile to cut them into

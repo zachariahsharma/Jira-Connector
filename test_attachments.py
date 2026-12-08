@@ -34,6 +34,17 @@ class ChooseTests(unittest.TestCase):
         files = {"P_FRONT.dxf": EDGE, "P_RIGHT.dxf": FACE, "P_TOP.dxf": EDGE}
         self.assertEqual([p.filename for p in choose_part_files(files)], ["P_RIGHT.dxf"])
 
+    def test_features_on_several_views_is_not_a_flat_plate(self):
+        # A 1x1 block or a box tube drilled on two faces (HAR-2089, HAR-2087).
+        drilled = dxf(line(0, 0, 254, 0), line(254, 0, 254, 25), line(254, 25, 0, 25), line(0, 25, 0, 0), circle(10, 10, 3, "0"))
+        files = {"P_FRONT.dxf": drilled, "P_RIGHT.dxf": EDGE, "P_TOP.dxf": drilled}
+        self.assertEqual(choose_part_files(files), [])
+
+    def test_face_with_holes_and_plain_edge_views_is_a_plate(self):
+        face = dxf(line(0, 0, 254, 0), line(254, 0, 254, 152), line(254, 152, 0, 152), line(0, 152, 0, 0), circle(10, 10, 3, "0"))
+        files = {"P_FRONT.dxf": EDGE, "P_RIGHT.dxf": face, "P_TOP.dxf": EDGE}
+        self.assertEqual([p.filename for p in choose_part_files(files)], ["P_RIGHT.dxf"])
+
     def test_pockets_merge_into_profile_on_depth_layers(self):
         pocket = dxf(circle(10, 10, 3, "0"))
         files = {"P.dxf": FACE, "P_POCKET_0.250.dxf": pocket, "P_POCKET_0.125.dxf": pocket}
