@@ -79,11 +79,16 @@ def safe_json_response(response, context=""):
 
 def getTeamID():
     print("Base URL: ", BASE_URL)
+    # AutoCAM moved the team lookup to tRPC; keep the old route for older servers.
     try:
-        response = session.get(f"{BASE_URL}/api/teams")
+        response = session.get(f"{BASE_URL}/api/trpc/teams.get")
+        if response.status_code == 404:
+            response = session.get(f"{BASE_URL}/api/teams")
     except requests.exceptions.RequestException as exc:
         raise Exception("Could not reach AutoCAM API for team ID") from exc
     data = safe_json_response(response, "Fetch AutoCAM team ID")
+    if isinstance(data, dict) and isinstance(data.get("result"), dict):
+        data = data["result"].get("data")
     if not data:
         raise Exception("AutoCAM API returned no data for team ID")
     target = data[0] if isinstance(data, list) and data else data
