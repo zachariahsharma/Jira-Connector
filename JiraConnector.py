@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 import time
 import requests
 import json
+from attachments import DXF_NAME, STEP_NAME, choose_part_files, split_quantity
 
 
 load_dotenv()
@@ -132,7 +133,8 @@ def handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
     if parts is None:
         parts = []
     for part in parts:
-        if part.get("ticket") == Ticket:
+        # One ticket can hold several different parts (e.g. three flat patterns).
+        if part.get("ticket") == Ticket and part.get("name") == Name:
             return
     response = session.post(
         f"{BASE_URL}/api/pc/{category_id}/parts",
@@ -448,6 +450,23 @@ def finalizeDraft(draft_id):
     return True
 
 
+def ticketPartFiles(issue, draft_type):
+    """Files to upload for a ticket: STEP for box tubes; STEP or DXF for parts."""
+    attachments = issue.get_field("attachment") or []
+    steps = sorted((a for a in attachments if STEP_NAME.search(a.filename)), key=lambda a: a.filename)
+    if steps:
+        # The jira Attachment downloads lazily, only when a part is uploaded.
+        return [steps[0]]
+    if draft_type == "box_tube":
+        return []
+    try:
+        dxfs = {a.filename: a.get() for a in attachments if DXF_NAME.search(a.filename)}
+        return choose_part_files(dxfs)
+    except Exception as exc:
+        print(f"Could not read DXF attachments on {issue.key}: {exc}")
+        return []
+
+
 ### Main Function
 def processJiraIssues():
     global consecutive_empty_jira_passes
@@ -470,13 +489,12 @@ def processJiraIssues():
     processed = 0
     for issue in issues:
         Ticket = issue.key
-        attachments = issue.get_field("attachment") or []
-        attachments = [att for att in attachments if att.filename.endswith(".step")]
-        attachment = attachments[0] if attachments else None
-
         Name = issue.get_field("summary")
         if isinstance(Name, str):
             Name = Name.strip()
+        draft_type = "box_tube" if Name and "tube" in Name.lower() else "part"
+        part_files = ticketPartFiles(issue, draft_type)
+        attachment = part_files[0] if part_files else None
 
         Epic = None
         epic_link = issue.get_field("customfield_10110")
@@ -494,7 +512,7 @@ def processJiraIssues():
             if Material == "":
                 Material = None
         Thickness = safe_positive_float(str(issue.get_field("customfield_10207")))
-        draft_type = "box_tube" if Name and "tube" in Name.lower() else "part"
+        part_quantity = split_quantity(Quantity, len(part_files) or 1)
         existing_draft = findDraftForTicket(
             Ticket, draft_type, drafts_by_ticket_type, drafts_by_ticket
         )
@@ -523,7 +541,7 @@ def processJiraIssues():
             bool(Name)
             and bool(Epic)
             and bool(Ticket)
-            and Quantity is not None
+            and part_quantity is not None
             and has_attachment
         )
         if draft_type == "part":
@@ -546,6 +564,17 @@ def processJiraIssues():
                         existing_draft["file_name"] = attachment.filename
             else:
                 createDraft(teamid, draft_type, draft_metadata, attachment)
+            continue
+
+        if len(part_files) > 1:
+            # Drafts hold one file; a multi-part ticket goes straight to parts.
+            if existing_draft:
+                deleteDraft(existing_draft["id"])
+            category_id = handlePostgresPartCategories(Material, Thickness)
+            if category_id:
+                for part_file in part_files:
+                    handlePostgresParts(f"{Name} - {part_file.label}", Epic, Ticket, part_quantity, category_id, part_file)
+                processed += 1
             continue
 
         if existing_draft:
