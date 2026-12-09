@@ -1,11 +1,20 @@
 import unittest
 
-from attachments import choose_part_files, merge_pockets, outline_area, split_quantity
+from attachments import choose_part, choose_part_files, merge_pockets, outline_area, outline_area_in2
 
 
-def dxf(*entities):
-    return ("0\nSECTION\n2\nHEADER\n9\n$MEASUREMENT\n70\n1\n0\nENDSEC\n"
+def dxf(*entities, header="9\n$MEASUREMENT\n70\n1\n"):
+    return ("0\nSECTION\n2\nHEADER\n" + header + "0\nENDSEC\n"
             "0\nSECTION\n2\nENTITIES\n" + "".join(entities) + "0\nENDSEC\n0\nEOF\n").encode()
+
+
+def rect(w, h, **kw):
+    return dxf(line(0, 0, w, 0), line(w, 0, w, h), line(w, h, 0, h), line(0, h, 0, 0), **kw)
+
+
+INCHES = "9\n$INSUNITS\n70\n1\n"
+MM = "9\n$INSUNITS\n70\n4\n"
+UNITLESS = ""
 
 
 def line(x0, y0, x1, y1, layer="0"):
@@ -55,10 +64,34 @@ class ChooseTests(unittest.TestCase):
         self.assertLess(text.index("POCKET_0.125"), text.index("POCKET_0.250"))
         self.assertTrue(text.rstrip().endswith("EOF"))
 
-    def test_several_unrelated_dxfs_become_several_parts(self):
-        files = {"support - Flat pattern of Part 1 (1).dxf": FACE, "support - Flat pattern of Part 2 (1).dxf": EDGE}
-        parts = choose_part_files(files)
-        self.assertEqual([p.label for p in parts], ["support - Flat pattern of Part 1 (1)", "support - Flat pattern of Part 2 (1)"])
+    def test_one_ticket_is_one_part_the_largest_face(self):
+        # A side view exported by mistake next to the face: only the face is cut.
+        files = {"support - Flat pattern of Part 1 (1).dxf": EDGE, "support - Flat pattern of Part 2 (1).dxf": FACE}
+        (part,) = choose_part_files(files)
+        self.assertEqual((part.label, part.filename), ("", "support - Flat pattern of Part 2 (1).dxf"))
+
+    def test_duplicate_exports_make_one_part(self):
+        files = {"VP26-1100A - Gearbox Plate.dxf": FACE, "VP26-1100A Gearbox Plate.dxf": FACE}
+        self.assertEqual(len(choose_part_files(files)), 1)
+
+    def test_areas_compare_in_inches_across_units(self):
+        # 100 x 50 mm is 7.75 sq in; 3 x 3 in is 9 sq in, so the inch file is bigger.
+        files = {"a.dxf": rect(100, 50, header=MM), "b.dxf": rect(3, 3, header=INCHES)}
+        self.assertEqual(choose_part_files(files)[0].filename, "b.dxf")
+
+    def test_unitless_large_drawings_read_as_mm(self):
+        self.assertAlmostEqual(outline_area_in2(rect(254, 254, header=UNITLESS)), 100.0, places=3)
+        self.assertAlmostEqual(outline_area_in2(rect(10, 10, header=UNITLESS)), 100.0, places=3)
+
+    def test_choose_part_reports_what_it_skipped(self):
+        files = {"face.dxf": FACE, "edge.dxf": EDGE, "notes.pdf": b""}
+        part, skipped = choose_part(files)
+        self.assertEqual((part.filename, skipped), ("face.dxf", ["edge.dxf"]))
+        self.assertEqual(choose_part({"face.dxf": FACE}), (choose_part_files({"face.dxf": FACE})[0], []))
+
+    def test_views_of_one_part_are_not_reported_as_skipped_parts(self):
+        part, skipped = choose_part({"P_FRONT.dxf": EDGE, "P_RIGHT.dxf": FACE})
+        self.assertEqual((part.filename, skipped), ("P_RIGHT.dxf", []))
 
     def test_nothing_usable(self):
         self.assertEqual(choose_part_files({"a.png": b"", "b.pdf": b""}), [])
@@ -70,14 +103,6 @@ class ChooseTests(unittest.TestCase):
 
     def test_merge_without_pockets_is_identity(self):
         self.assertEqual(merge_pockets(FACE, {}), FACE)
-
-
-class QuantityTests(unittest.TestCase):
-    def test_even_split_and_ambiguous_totals(self):
-        self.assertEqual(split_quantity(6, 3), 2)
-        self.assertEqual(split_quantity(4, 1), 4)
-        self.assertIsNone(split_quantity(5, 3))
-        self.assertIsNone(split_quantity(None, 2))
 
 
 if __name__ == "__main__":
