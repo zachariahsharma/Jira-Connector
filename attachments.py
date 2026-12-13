@@ -10,7 +10,10 @@ people and the BOM uploader attach:
 - "<PN>_FRONT.dxf", "_TOP", ...       view exports; the largest view is the plate face.
                                       If several views show holes or curves the part is
                                       not flat (a block or tube) and needs a STEP instead.
-- several unrelated DXFs              several parts on one ticket (e.g. flat patterns)
+
+A ticket is one part. When it carries several DXFs (a side view exported by
+mistake, duplicate exports, extra flat patterns) the one with the largest
+outline, compared in square inches, is the part; the rest are reported back.
 """
 
 import re
@@ -21,13 +24,17 @@ DXF_NAME = re.compile(r"\.dxf$", re.I)
 POCKET_NAME = re.compile(r"^(?P<base>.+?)_POCKET_(?P<depth>\d*\.?\d+)\.dxf$", re.I)
 VIEW_NAME = re.compile(r"^(?P<base>.+?)_(?P<view>FRONT|BACK|TOP|BOTTOM|LEFT|RIGHT)\.dxf$", re.I)
 COORD_CODES = {"10", "20", "11", "21"}
+# Inches per drawing unit for the DXF $INSUNITS codes AutoCAM parts use.
+INSUNITS = {1: 1.0, 2: 12.0, 4: 1 / 25.4, 5: 1 / 2.54, 6: 1 / 0.0254}
+# A drawing with no units wider than this is in mm; no robot plate is 60 inches.
+UNITLESS_MM_THRESHOLD = 60.0
 
 
 @dataclass(frozen=True)
 class PartFile:
     """One AutoCAM part to create from a ticket."""
 
-    label: str  # distinguishes parts when a ticket has several; "" otherwise
+    label: str  # always "": a ticket is one part
     filename: str
     content: bytes
 
@@ -48,12 +55,12 @@ def split_entities(text):
     raise ValueError("DXF has no ENTITIES section")
 
 
-def outline_area(content):
-    """Bounding-box area of a DXF's entities, in drawing units; 0 if unreadable."""
+def outline_extents(content):
+    """Width and height of a DXF's entities, in drawing units; (0, 0) if unreadable."""
     try:
         _, body, _ = split_entities(content.decode("latin-1"))
     except ValueError:
-        return 0.0
+        return 0.0, 0.0
     xs, ys = [], []
     for i in range(0, len(body) - 1, 2):
         code, value = body[i].strip(), body[i + 1].strip()
@@ -63,8 +70,48 @@ def outline_area(content):
             except ValueError:
                 continue
     if not xs or not ys:
-        return 0.0
-    return (max(xs) - min(xs)) * (max(ys) - min(ys))
+        return 0.0, 0.0
+    return max(xs) - min(xs), max(ys) - min(ys)
+
+
+def outline_area(content):
+    """Bounding-box area of a DXF's entities, in drawing units; 0 if unreadable."""
+    width, height = outline_extents(content)
+    return width * height
+
+
+def header_values(content):
+    """{"$NAME": value} for the first value of each HEADER variable."""
+    lines = content.decode("latin-1").replace("\r\n", "\n").split("\n")
+    values = {}
+    for i in range(0, len(lines) - 3, 2):
+        code, value = lines[i].strip(), lines[i + 1].strip()
+        if code == "0" and value == "ENDSEC" and values:
+            break
+        if code == "9":
+            values[value] = lines[i + 3].strip()
+    return values
+
+
+def inches_per_unit(content, extent):
+    """Drawing-unit scale, the same way the Fusion runner reads it."""
+    values = header_values(content)
+    try:
+        insunits = int(float(values.get("$INSUNITS", "0") or 0))
+    except ValueError:
+        insunits = 0
+    if insunits in INSUNITS:
+        return INSUNITS[insunits]
+    if "$MEASUREMENT" in values:
+        return 1 / 25.4 if values["$MEASUREMENT"] == "1" else 1.0
+    return 1 / 25.4 if extent > UNITLESS_MM_THRESHOLD else 1.0
+
+
+def outline_area_in2(content):
+    """Bounding-box area in square inches, so mm and inch exports compare fairly."""
+    width, height = outline_extents(content)
+    scale = inches_per_unit(content, max(width, height))
+    return width * height * scale * scale
 
 
 def has_features(content):
@@ -97,8 +144,8 @@ def merge_pockets(profile, pockets):
     return "\n".join(before + merged + after).encode("latin-1")
 
 
-def choose_part_files(files):
-    """Map {filename: bytes} from a ticket to the PartFiles AutoCAM should get."""
+def candidate_parts(files):
+    """Every part the ticket's DXFs could be: one per profile, view set or STEP."""
     steps = sorted(name for name in files if STEP_NAME.search(name))
     if steps:
         return [PartFile("", steps[0], files[steps[0]])]
@@ -124,19 +171,21 @@ def choose_part_files(files):
             name = max(group["views"], key=lambda n: outline_area(files[n]))
         if name is None:
             continue  # pocket files with no profile to cut them into
-        parts.append(PartFile(base, name, merge_pockets(files[name], group.get("pockets", {}))))
-    if len(parts) == 1:
-        return [PartFile("", parts[0].filename, parts[0].content)]
+        parts.append(PartFile("", name, merge_pockets(files[name], group.get("pockets", {}))))
     return parts
 
 
-def split_quantity(total, count):
-    """Each part's quantity when one ticket holds `count` different parts.
+def choose_part(files):
+    """(the ticket's one PartFile or None, filenames of the other candidates)."""
+    parts = candidate_parts(files)
+    if not parts:
+        return None, []
+    # Largest face wins; ties go to the first filename so the pick never flips.
+    best = max(enumerate(parts), key=lambda item: (round(outline_area_in2(files[item[1].filename]), 6), -item[0]))[1]
+    return best, [p.filename for p in parts if p is not best]
 
-    "2 of each, 6 total" splits evenly; anything else is left for a person.
-    """
-    if total is None or count <= 0:
-        return None
-    if count == 1:
-        return total
-    return total // count if total % count == 0 else None
+
+def choose_part_files(files):
+    """[the ticket's one PartFile], or [] when nothing on it can be cut."""
+    part, _ = choose_part(files)
+    return [part] if part else []

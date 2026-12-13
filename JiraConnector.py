@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 import time
 import requests
 import json
-from attachments import DXF_NAME, STEP_NAME, choose_part_files, split_quantity
+from attachments import DXF_NAME, STEP_NAME, choose_part
 
 
 load_dotenv()
@@ -133,9 +133,8 @@ def handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
     if parts is None:
         parts = []
     for part in parts:
-        # One ticket can hold several different parts (e.g. three flat patterns).
         if part.get("ticket") == Ticket and part.get("name") == Name:
-            return
+            return False
     response = session.post(
         f"{BASE_URL}/api/pc/{category_id}/parts",
         files={
@@ -155,16 +154,18 @@ def handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
         },
     )
     created = safe_json_response(response, f"Create part for ticket {Ticket}")
-    if created is None:
-        print(
-            "Data sent:",
-            {
-                "name": Name,
-                "epic": Epic,
-                "ticket": Ticket,
-                "quantity": Quantity,
-            },
-        )
+    if created is not None:
+        return True
+    print(
+        "Data sent:",
+        {
+            "name": Name,
+            "epic": Epic,
+            "ticket": Ticket,
+            "quantity": Quantity,
+        },
+    )
+    return False
 
 
 def cleanUpOldParts(issue_keys: set[str]):
@@ -450,21 +451,39 @@ def finalizeDraft(draft_id):
     return True
 
 
-def ticketPartFiles(issue, draft_type):
-    """Files to upload for a ticket: STEP for box tubes; STEP or DXF for parts."""
+def ticketPartFile(issue, draft_type):
+    """(file to upload, other DXFs passed over): STEP for box tubes; STEP or DXF for parts."""
     attachments = issue.get_field("attachment") or []
     steps = sorted((a for a in attachments if STEP_NAME.search(a.filename)), key=lambda a: a.filename)
     if steps:
         # The jira Attachment downloads lazily, only when a part is uploaded.
-        return [steps[0]]
+        return steps[0], []
     if draft_type == "box_tube":
-        return []
+        return None, []
     try:
         dxfs = {a.filename: a.get() for a in attachments if DXF_NAME.search(a.filename)}
-        return choose_part_files(dxfs)
+        part, skipped = choose_part(dxfs)
     except Exception as exc:
         print(f"Could not read DXF attachments on {issue.key}: {exc}")
-        return []
+        return None, []
+    if part and skipped:
+        print(f"{issue.key}: using {part.filename}; passed over {', '.join(skipped)}")
+    return part, skipped
+
+
+def noteSkippedDxfs(issue, used, skipped):
+    """Tell the ticket which DXF became the part, once, when it had several."""
+    if not skipped:
+        return
+    text = (
+        f"AutoCAM made this part from *{used}*, the largest DXF on the ticket. "
+        f"It did not use: {', '.join(skipped)}. "
+        "If that's the wrong file, remove the extra DXFs or attach a STEP."
+    )
+    try:
+        jira.add_comment(issue, text)
+    except Exception as exc:
+        print(f"Could not comment on {issue.key}: {exc}")
 
 
 ### Main Function
@@ -493,8 +512,7 @@ def processJiraIssues():
         if isinstance(Name, str):
             Name = Name.strip()
         draft_type = "box_tube" if Name and "tube" in Name.lower() else "part"
-        part_files = ticketPartFiles(issue, draft_type)
-        attachment = part_files[0] if part_files else None
+        attachment, skipped_dxfs = ticketPartFile(issue, draft_type)
 
         Epic = None
         epic_link = issue.get_field("customfield_10110")
@@ -512,7 +530,6 @@ def processJiraIssues():
             if Material == "":
                 Material = None
         Thickness = safe_positive_float(str(issue.get_field("customfield_10207")))
-        part_quantity = split_quantity(Quantity, len(part_files) or 1)
         existing_draft = findDraftForTicket(
             Ticket, draft_type, drafts_by_ticket_type, drafts_by_ticket
         )
@@ -541,7 +558,7 @@ def processJiraIssues():
             bool(Name)
             and bool(Epic)
             and bool(Ticket)
-            and part_quantity is not None
+            and Quantity is not None
             and has_attachment
         )
         if draft_type == "part":
@@ -566,17 +583,6 @@ def processJiraIssues():
                 createDraft(teamid, draft_type, draft_metadata, attachment)
             continue
 
-        if len(part_files) > 1:
-            # Drafts hold one file; a multi-part ticket goes straight to parts.
-            if existing_draft:
-                deleteDraft(existing_draft["id"])
-            category_id = handlePostgresPartCategories(Material, Thickness)
-            if category_id:
-                for part_file in part_files:
-                    handlePostgresParts(f"{Name} - {part_file.label}", Epic, Ticket, part_quantity, category_id, part_file)
-                processed += 1
-            continue
-
         if existing_draft:
             metadata_updated = updateDraftMetadata(existing_draft["id"], draft_metadata)
             if not metadata_updated:
@@ -599,7 +605,8 @@ def processJiraIssues():
 
         category_id = handlePostgresPartCategories(Material, Thickness)
         if category_id:
-            handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment)
+            if handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
+                noteSkippedDxfs(issue, attachment.filename, skipped_dxfs)
             processed += 1
 
     print(f"Finished processing issues. {processed} processed.")
