@@ -19,6 +19,8 @@ outline, compared in square inches, is the part; the rest are reported back.
 import re
 from dataclasses import dataclass
 
+# A part number such as VR25P-2215A: letters and digits, a dash, then digits.
+PART_NUMBER = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]+\d+[A-Za-z]*-\d+[A-Za-z]*)(?![A-Za-z0-9])")
 STEP_NAME = re.compile(r"\.(step|stp)$", re.I)
 DXF_NAME = re.compile(r"\.dxf$", re.I)
 POCKET_NAME = re.compile(r"^(?P<base>.+?)_POCKET_(?P<depth>\d*\.?\d+)\.dxf$", re.I)
@@ -28,6 +30,45 @@ COORD_CODES = {"10", "20", "11", "21"}
 INSUNITS = {1: 1.0, 2: 12.0, 4: 1 / 25.4, 5: 1 / 2.54, 6: 1 / 0.0254}
 # A drawing with no units wider than this is in mm; no robot plate is 60 inches.
 UNITLESS_MM_THRESHOLD = 60.0
+
+
+def part_number(text):
+    """The first part number in a ticket summary or file name, upper case; None if it has none."""
+    match = PART_NUMBER.search(text or "")
+    return match.group(1).upper() if match else None
+
+
+def current_attachments(summary, attachments):
+    """(the attachments of the part's current number, a note about the choice or None).
+
+    Jira can't delete attachments, so a renumbered part's ticket can carry files
+    under its old number as well as its new one. Files with the ticket's own
+    number win. With none of those, files that all share one other number are
+    the part renumbered after they were attached: they're used as normal. With
+    several other numbers, the most recently attached number's files are used.
+    Files with no part number are only used when no file has one.
+    """
+    by_number = {}
+    for attachment in attachments:
+        number = part_number(attachment.filename)
+        if number:
+            by_number.setdefault(number, []).append(attachment)
+    if not by_number:
+        return list(attachments), None
+    wanted = part_number(summary)
+    if wanted in by_number:
+        chosen, note = wanted, None
+    elif len(by_number) == 1:
+        chosen = next(iter(by_number))
+        note = f"files are all {chosen}, not {wanted}; using them (the part was renumbered)" if wanted else None
+    else:
+        chosen = max(by_number, key=lambda n: max(str(getattr(a, "created", "") or "") for a in by_number[n]))
+        others = ", ".join(sorted(n for n in by_number if n != chosen))
+        note = f"no files are {wanted}; using {chosen}, the newest attached (passed over {others})"
+    skipped = [n for n in by_number if n != chosen]
+    if wanted in by_number and skipped:
+        note = f"using its {wanted} files; passed over {', '.join(sorted(skipped))}"
+    return by_number[chosen], note
 
 
 @dataclass(frozen=True)
