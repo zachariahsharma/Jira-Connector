@@ -6,7 +6,8 @@ from dotenv import load_dotenv
 import time
 import requests
 import json
-from attachments import DXF_NAME, STEP_NAME, choose_part
+from attachments import DXF_NAME, STEP_NAME, choose_part, current_attachments
+from done import closest_user, done_tickets
 
 
 load_dotenv()
@@ -18,6 +19,12 @@ JIRA_PASSWORD = os.getenv("JIRA_PASSWORD")
 JIRA_SERVER = os.getenv("JIRA_SERVER")
 AUTOCAM_APIKEY = os.getenv("AUTOCAM_APIKEY")
 BASE_URL = os.getenv("AUTOCAM_BASEURL")
+# Where to read cut-and-deleted sheets; an older AutoCAM at BASE_URL may not have them.
+DONE_URL = os.getenv("AUTOCAM_DONE_URL") or BASE_URL
+# The Jira status a ticket moves to once AutoCAM has made all of it.
+DONE_STATUS = os.getenv("JIRA_DONE_STATUS", "Manufacturing")
+# Log what would move instead of changing Jira.
+DRY_RUN = os.getenv("JIRA_DONE_DRY_RUN", "").lower() not in ("", "0", "false", "no")
 
 
 ### JIRA Setup
@@ -130,11 +137,21 @@ def handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
     parts = safe_json_response(
         parts_response, f"Fetch parts for category {category_id}"
     )
-    if parts is None:
-        parts = []
-    for part in parts:
-        if part.get("ticket") == Ticket and part.get("name") == Name:
-            return False
+    if not isinstance(parts, list):
+        # Can't tell what's there: creating now could duplicate the part.
+        print(f"Skipping {Ticket}: couldn't read category {category_id}'s parts.")
+        return False
+    existing = [part for part in parts if part.get("ticket") == Ticket]
+    if existing:
+        # One part per ticket: a renamed ticket renames its part instead of making another.
+        if not any(part.get("name") == Name for part in existing):
+            part = max(existing, key=lambda p: p.get("id") or 0)
+            renamed = session.patch(f"{BASE_URL}/api/parts/{part['id']}", json={"name": Name})
+            if renamed.ok:
+                print(f"{Ticket}: renamed part {part['id']} from {part.get('name')!r} to {Name!r}")
+            else:
+                print(f"{Ticket}: couldn't rename part {part['id']}: {renamed.status_code} {renamed.text[:200]}")
+        return False
     response = session.post(
         f"{BASE_URL}/api/pc/{category_id}/parts",
         files={
@@ -305,12 +322,16 @@ def cleanUpOldDrafts(issue_keys: set[str], drafts, issue_prefixes: set[str]):
 def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None):
     boxtubes_response = session.get(f"{BASE_URL}/api/boxTubes")
     boxtubes = safe_json_response(boxtubes_response, "Fetch box tubes")
-    if boxtubes is None:
-        boxtubes = []
     if not isinstance(boxtubes, list):
-        boxtubes = []
+        # Can't tell what's there: creating now could duplicate the box tube.
+        print(f"Skipping {Ticket}: couldn't read AutoCAM's box tubes.")
+        return
     for boxtube in boxtubes:
         if boxtube.get("ticket") == Ticket:
+            if boxtube.get("name") != Name and boxtube.get("id"):
+                renamed = session.patch(f"{BASE_URL}/api/boxTubes/{boxtube['id']}", json={"name": Name})
+                if renamed.ok:
+                    print(f"{Ticket}: renamed box tube {boxtube['id']} to {Name!r}")
             return
     response = session.post(
         f"{BASE_URL}/api/boxTubes",
@@ -339,19 +360,25 @@ def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None)
 
 
 def fetchTeamDrafts(team_id):
+    """(drafts, by ticket and type, by ticket), or None when AutoCAM's drafts can't be read.
+
+    None must stop the pass: treating a failed read as "no drafts" made a new
+    copy of every incomplete ticket's draft each time AutoCAM timed out.
+    """
     if not team_id:
-        return [], {}, {}
+        return None
     try:
         response = session.get(f"{BASE_URL}/api/drafts")
     except requests.exceptions.RequestException as exc:
         print(f"Failed to fetch drafts: {exc}")
-        return [], {}, {}
+        return None
     drafts = safe_json_response(response, "Fetch drafts")
     if drafts is None:
-        return [], {}, {}
+        return None
     if not isinstance(drafts, list):
-        print("Fetch drafts returned unexpected payload; ignoring.")
-        return [], {}, {}
+        print("Fetch drafts returned unexpected payload; skipping this pass.")
+        return None
+    drafts = dropDuplicateDrafts(drafts)
     drafts_by_ticket_type = {}
     drafts_by_ticket = {}
     for draft in drafts:
@@ -361,6 +388,31 @@ def fetchTeamDrafts(team_id):
             drafts_by_ticket_type[(ticket, draft_type)] = draft
             drafts_by_ticket.setdefault(ticket, []).append(draft)
     return drafts, drafts_by_ticket_type, drafts_by_ticket
+
+
+def dropDuplicateDrafts(drafts):
+    """Keep one draft per ticket and type, deleting the others.
+
+    The one kept has a file if any does, then is the newest.
+    """
+    groups = {}
+    kept = []
+    for draft in drafts:
+        ticket = draft.get("ticket")
+        if not ticket or not draft.get("type"):
+            kept.append(draft)
+            continue
+        groups.setdefault((ticket, draft.get("type")), []).append(draft)
+    for (ticket, _), group in groups.items():
+        group.sort(
+            key=lambda d: (bool(d.get("has_file")), str(d.get("created_at") or ""), d.get("id") or 0),
+            reverse=True,
+        )
+        kept.append(group[0])
+        for extra in group[1:]:
+            if deleteDraft(extra["id"]):
+                print(f"Deleted duplicate draft {extra['id']} for {ticket}; kept {group[0].get('id')}")
+    return kept
 
 
 def findDraftForTicket(ticket, draft_type, drafts_by_ticket_type, drafts_by_ticket):
@@ -451,9 +503,126 @@ def finalizeDraft(draft_id):
     return True
 
 
+def fetchDeletedPlates():
+    """Every cut sheet deleted in AutoCAM, oldest first; None if they can't be read."""
+    rows, after = [], 0
+    while True:
+        try:
+            response = session.get(f"{DONE_URL}/api/deleted-plates", params={"after": after} if after else None)
+        except requests.exceptions.RequestException as exc:
+            print(f"Couldn't reach {DONE_URL} for deleted sheets: {exc}")
+            return None
+        if response.status_code == 404:
+            print(f"{DONE_URL} has no /api/deleted-plates; set AUTOCAM_DONE_URL to a newer AutoCAM.")
+            return None
+        page = safe_json_response(response, "Fetch deleted sheets")
+        if not isinstance(page, list):
+            return None
+        rows += page
+        if len(page) < 200:
+            return rows
+        after = page[-1].get("id") or after
+
+
+def liveTickets():
+    """Tickets that still have a part or box tube in AutoCAM; None if any read fails."""
+    try:
+        categories = safe_json_response(session.get(f"{BASE_URL}/api/pc"), "Fetch part categories")
+        if not isinstance(categories, list):
+            return None
+        tickets = set()
+        for category in categories:
+            category_id = category.get("id") if isinstance(category, dict) else None
+            if not category_id:
+                continue
+            parts = safe_json_response(session.get(f"{BASE_URL}/api/pc/{category_id}/parts"), f"Fetch parts for category {category_id}")
+            if not isinstance(parts, list):
+                return None
+            tickets |= {part.get("ticket") for part in parts if isinstance(part, dict)}
+        tubes = safe_json_response(session.get(f"{BASE_URL}/api/boxTubes"), "Fetch box tubes")
+        if not isinstance(tubes, list):
+            return None
+        tickets |= {tube.get("ticket") for tube in tubes if isinstance(tube, dict)}
+        return tickets
+    except requests.exceptions.RequestException as exc:
+        print(f"Couldn't read AutoCAM's parts: {exc}")
+        return None
+
+
+def finishedTickets(issues):
+    """{ticket: who deleted its last sheet} for this pass's tickets that AutoCAM has made in full."""
+    deletions = fetchDeletedPlates()
+    if not deletions:
+        return {}
+    live = liveTickets()
+    if live is None:
+        return {}
+    quantities = {issue.key: safe_positive_int(issue.get_field("customfield_10206")) for issue in issues}
+    done = done_tickets(deletions, live, quantities)
+    return {ticket: who for ticket, who in done.items() if ticket in quantities}
+
+
+def assignableUser(issue, name):
+    """The Jira user who can take `issue` whose name is closest to `name`, or None."""
+    if not name:
+        return None
+    seen, users = set(), []
+    for word in [name] + name.split():
+        try:
+            found = jira.search_assignable_users_for_issues(username=word, issueKey=issue.key, maxResults=50)
+        except Exception as exc:
+            print(f"Couldn't search Jira users for {word!r}: {exc}")
+            continue
+        for user in found:
+            key = getattr(user, "name", None) or getattr(user, "accountId", None)
+            if key and key not in seen:
+                seen.add(key)
+                users.append(user)
+    return closest_user(name, users)
+
+
+def moveFinishedTicket(issue, deleted_by):
+    """Move a ticket AutoCAM finished to DONE_STATUS, assigned to whoever cut it."""
+    try:
+        transitions = jira.transitions(issue)
+    except Exception as exc:
+        print(f"{issue.key}: couldn't read its transitions: {exc}")
+        return
+    wanted = DONE_STATUS.lower()
+    transition = next(
+        (t for t in transitions if (t.get("to") or {}).get("name", "").lower() == wanted or t.get("name", "").lower() == wanted),
+        None,
+    )
+    if not transition:
+        names = ", ".join(sorted({(t.get("to") or {}).get("name", t.get("name", "?")) for t in transitions}))
+        print(f"{issue.key}: no way to move it to {DONE_STATUS} from here (can go to: {names})")
+        return
+    user = assignableUser(issue, deleted_by)
+    who = getattr(user, "displayName", None) or "nobody"
+    if deleted_by and not user:
+        print(f"{issue.key}: no Jira user's name is close to {deleted_by!r}; leaving it unassigned")
+    if DRY_RUN:
+        print(f"[dry run] would move {issue.key} to {DONE_STATUS} and assign {who} (deleted by {deleted_by!r})")
+        return
+    try:
+        jira.transition_issue(issue, transition["id"])
+    except Exception as exc:
+        print(f"{issue.key}: couldn't move it to {DONE_STATUS}: {exc}")
+        return
+    print(f"{issue.key}: AutoCAM made all of it; moved to {DONE_STATUS}")
+    if user:
+        try:
+            jira.assign_issue(issue, getattr(user, "name", None) or user.accountId)
+            print(f"{issue.key}: assigned to {who}")
+        except Exception as exc:
+            print(f"{issue.key}: couldn't assign {who}: {exc}")
+
+
 def ticketPartFile(issue, draft_type):
     """(file to upload, other DXFs passed over): STEP for box tubes; STEP or DXF for parts."""
-    attachments = issue.get_field("attachment") or []
+    attachments, note = current_attachments(issue.get_field("summary"), issue.get_field("attachment") or [])
+    if note:
+        print(f"{issue.key}: {note}")
     steps = sorted((a for a in attachments if STEP_NAME.search(a.filename)), key=lambda a: a.filename)
     if steps:
         # The jira Attachment downloads lazily, only when a part is uploaded.
@@ -493,7 +662,11 @@ def processJiraIssues():
     issue_count = len(issues)
     issue_keys = {issue.key for issue in issues}
     issue_prefixes = {key.split("-")[0] for key in issue_keys if "-" in key}
-    drafts, drafts_by_ticket_type, drafts_by_ticket = fetchTeamDrafts(teamid)
+    fetched = fetchTeamDrafts(teamid)
+    if fetched is None:
+        print("Skipping this pass: couldn't read AutoCAM's drafts, so new ones could be duplicates.")
+        return
+    drafts, drafts_by_ticket_type, drafts_by_ticket = fetched
 
     if issue_count == 0:
         consecutive_empty_jira_passes += 1
@@ -505,9 +678,21 @@ def processJiraIssues():
 
     print("issues found:", issue_count)
 
+    # Tickets AutoCAM has made in full go on to the next column; never make their parts again.
+    try:
+        finished = finishedTickets(issues)
+    except Exception as exc:
+        print(f"Couldn't work out finished tickets: {exc}")
+        finished = {}
+    for issue in issues:
+        if issue.key in finished:
+            moveFinishedTicket(issue, finished[issue.key])
+
     processed = 0
     for issue in issues:
         Ticket = issue.key
+        if Ticket in finished:
+            continue
         Name = issue.get_field("summary")
         if isinstance(Name, str):
             Name = Name.strip()
