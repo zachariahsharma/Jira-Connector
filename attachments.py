@@ -230,3 +230,30 @@ def choose_part_files(files):
     """[the ticket's one PartFile], or [] when nothing on it can be cut."""
     part, _ = choose_part(files)
     return [part] if part else []
+
+
+# Pictures AutoCAM shows on a box tube's card.
+PICTURE_NAME = re.compile(r"\.(png|jpe?g|webp)$", re.I)
+PICTURE_TYPES = ("image/png", "image/jpeg", "image/webp")
+MAX_PICTURE_BYTES = 8 * 1024 * 1024
+
+
+def choose_picture(summary, attachments):
+    """The ticket's picture for its AutoCAM card, or None.
+
+    Any PNG, JPEG or WebP attachment of at most 8 MB, including ones pasted
+    into the ticket (named like image-20250101-120000.png). One named with the
+    ticket's part number wins; otherwise the newest.
+    """
+    pictures = [
+        a
+        for a in attachments
+        if (PICTURE_NAME.search(a.filename or "") or getattr(a, "mimeType", None) in PICTURE_TYPES)
+        and (getattr(a, "size", None) or 0) <= MAX_PICTURE_BYTES
+    ]
+    if not pictures:
+        return None
+    wanted = part_number(summary)
+    named = [a for a in pictures if wanted and part_number(a.filename) == wanted]
+    newest = lambda a: str(getattr(a, "created", "") or "")
+    return max(named or pictures, key=newest)
