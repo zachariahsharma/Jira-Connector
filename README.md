@@ -11,6 +11,7 @@ This connector monitors a Jira Hardware project for issues marked "Ready to Fabr
 - **Automatic Sync**: Polls Jira every 60 seconds for new fabrication jobs
 - **Part Categories**: Automatically organizes parts by material and thickness
 - **STEP File Support**: Extracts and uploads `.step` file attachments
+- **Box Tube Pictures**: Copies a PNG, JPEG or WebP on a box tube's ticket (one named with the part number first, else the newest; pasted screenshots count) to the tube's AutoCAM card, when the tube has no picture yet. AutoCAM sites from before pictures are left alone.
 - **Draft Flow**: Saves incomplete Jira tickets as AutoCAM drafts and finalizes them when the missing data arrives
 - **Cleanup**: Removes parts from AutoCAM when their corresponding Jira tickets are no longer in the queue
 

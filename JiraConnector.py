@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 import time
 import requests
 import json
-from attachments import DXF_NAME, STEP_NAME, choose_part, current_attachments
+from attachments import DXF_NAME, STEP_NAME, choose_part, choose_picture, current_attachments
 from done import closest_user, done_tickets
 
 
@@ -319,7 +319,79 @@ def cleanUpOldDrafts(issue_keys: set[str], drafts, issue_prefixes: set[str]):
             deleteDraft(draft["id"])
 
 
-def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None):
+# Box tube pictures. AutoCAM sites from before pictures have no image route:
+# found out once, then pictures are left alone until the connector restarts.
+pictures_supported = True
+# Tube id -> the Jira attachment id last sent as its picture, this run.
+sent_pictures = {}
+
+
+def tubeHasPicture(tube_id):
+    """True or False; None when AutoCAM can't say (pictures then go unsent)."""
+    global pictures_supported
+    try:
+        response = session.get(f"{BASE_URL}/api/boxTubes/{tube_id}/image", stream=True, timeout=30)
+    except requests.RequestException as exc:
+        print(f"Couldn't check box tube {tube_id}'s picture: {exc}")
+        return None
+    try:
+        if response.status_code == 200:
+            return True
+        if response.status_code == 404:
+            if "json" in response.headers.get("Content-Type", ""):
+                return False
+            # A page, not AutoCAM's answer: this AutoCAM has no pictures yet.
+            pictures_supported = False
+            print("AutoCAM at AUTOCAM_BASEURL doesn't take box tube pictures yet; skipping them.")
+        return None
+    finally:
+        response.close()
+
+
+def sendTubePicture(tube_id, Ticket, picture):
+    """Upload the ticket's picture as the tube's; True when AutoCAM kept it."""
+    global pictures_supported
+    try:
+        content = picture.get()
+    except Exception as exc:
+        print(f"{Ticket}: couldn't download picture {picture.filename}: {exc}")
+        return False
+    response = session.put(
+        f"{BASE_URL}/api/boxTubes/{tube_id}/image",
+        files={"image": (picture.filename, content, getattr(picture, "mimeType", None) or "application/octet-stream")},
+        timeout=60,
+    )
+    if response.ok:
+        sent_pictures[tube_id] = getattr(picture, "id", picture.filename)
+        print(f"{Ticket}: box tube {tube_id} picture set from {picture.filename}")
+        return True
+    if response.status_code in (404, 405) and "json" not in response.headers.get("Content-Type", ""):
+        pictures_supported = False
+        print("AutoCAM at AUTOCAM_BASEURL doesn't take box tube pictures yet; skipping them.")
+    else:
+        print(f"{Ticket}: AutoCAM refused picture {picture.filename}: {response.status_code} {response.text[:200]}")
+    return False
+
+
+def syncTubePicture(tube_id, Ticket, picture):
+    """Give the tube the ticket's picture when it has none, or when the ticket's picture changed this run."""
+    if not picture or not tube_id or not pictures_supported:
+        return
+    attachment_id = getattr(picture, "id", picture.filename)
+    if sent_pictures.get(tube_id) == attachment_id:
+        return
+    if tube_id not in sent_pictures:
+        has = tubeHasPicture(tube_id)
+        if has is None:
+            return
+        if has:
+            # Kept from before this run (or set by hand): leave it.
+            sent_pictures[tube_id] = attachment_id
+            return
+    sendTubePicture(tube_id, Ticket, picture)
+
+
+def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None, picture=None):
     boxtubes_response = session.get(f"{BASE_URL}/api/boxTubes")
     boxtubes = safe_json_response(boxtubes_response, "Fetch box tubes")
     if not isinstance(boxtubes, list):
@@ -332,6 +404,7 @@ def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None)
                 renamed = session.patch(f"{BASE_URL}/api/boxTubes/{boxtube['id']}", json={"name": Name})
                 if renamed.ok:
                     print(f"{Ticket}: renamed box tube {boxtube['id']} to {Name!r}")
+            syncTubePicture(boxtube.get("id"), Ticket, picture)
             return
     response = session.post(
         f"{BASE_URL}/api/boxTubes",
@@ -356,6 +429,12 @@ def handleBoxTubes(Name, Epic, Ticket, Quantity, teamid=teamid, attachment=None)
         print(
             f"Failed to create box/tube. Status: {response.status_code}, Response: {response.text}"
         )
+        return response
+    created = safe_json_response(response, "Create box tube")
+    if isinstance(created, dict) and created.get("id"):
+        sent_pictures.pop(created["id"], None)
+        if picture and pictures_supported:
+            sendTubePicture(created["id"], Ticket, picture)
     return response
 
 
@@ -784,7 +863,8 @@ def processJiraIssues():
             continue
 
         if draft_type == "box_tube":
-            handleBoxTubes(Name, Epic, Ticket, Quantity, teamid, attachment)
+            picture = choose_picture(Name, issue.get_field("attachment") or [])
+            handleBoxTubes(Name, Epic, Ticket, Quantity, teamid, attachment, picture)
             processed += 1
             continue
 
