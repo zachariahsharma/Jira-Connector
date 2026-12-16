@@ -6,6 +6,6 @@ COPY requirements.txt .
 
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY JiraConnector.py attachments.py done.py ./
+COPY JiraConnector.py attachments.py done.py laser.py ./
 
 CMD ["python", "JiraConnector.py"]
