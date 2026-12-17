@@ -73,6 +73,26 @@ The connector will continuously poll Jira and sync matching issues to AutoCAM.
 
 6. Cleans up any parts in AutoCAM that no longer have corresponding Jira tickets
 
+## Laser Cutter (AutoLaser)
+
+`JiraConnector.py` only takes `Machinery = "CNC Router"` tickets. Laser-cutter
+tickets go to AutoLaser, the kiosk next to the laser, through `laser.py`:
+
+- `laser.py queue` lists every `Machinery = "Laser Cutter"` ticket with its
+  material, thickness, quantity, epic, DXFs and first picture. Files the laptop
+  already has (by attachment id, in `KNOWN_IDS`) aren't sent again.
+- `laser.py move` moves tickets forward and nothing else: Ready to Fabricate →
+  Manufacturing when a plate starts cutting, Manufacturing → Post Processing
+  once every copy is cut. Each move is checked against the ticket's current
+  status, so Jira never goes backwards. Results come back one per move.
+
+AutoLaser holds no Jira credentials. It connects over SSH with one key whose
+`authorized_keys` entry is
+`restrict,command="/home/homelab/Jira-Connector/laser-ssh"`. `laser-ssh`
+accepts only attachment ids or `move <base64>` and pipes `laser.py` into the
+running `jira-connector` container, so it uses the connector's `.env` and a
+`git pull` deploys it without restarting the AutoCAM sync.
+
 ## Jira Custom Fields
 
 This connector expects the following custom fields on Jira issues:

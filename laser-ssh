@@ -1,0 +1,18 @@
+#!/bin/sh
+# Forced command for AutoLaser's restricted SSH key. In ~/.ssh/authorized_keys:
+#   restrict,command="/home/homelab/Jira-Connector/laser-ssh" ssh-ed25519 ... valor-laser-read
+# The client sends "<attachment ids>" for the queue (as it always has) or
+# "move <base64 moves>". Anything else is refused. laser.py is piped into the
+# running connector, so it uses the connector's Jira login and needs no rebuild.
+set -eu
+request=${SSH_ORIGINAL_COMMAND:-}
+here=$(dirname "$0")
+case "$request" in
+  "move "*)
+    moves=${request#move }
+    case "$moves" in "" | *[!A-Za-z0-9+/=]*) exit 2 ;; esac
+    exec /usr/bin/docker exec -i -e "MOVES=$moves" jira-connector python - move < "$here/laser.py" ;;
+  *)
+    case "$request" in *[!0-9,]*) exit 2 ;; esac
+    exec /usr/bin/docker exec -i -e "KNOWN_IDS=$request" jira-connector python - queue < "$here/laser.py" ;;
+esac
