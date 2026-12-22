@@ -107,3 +107,35 @@ class ChooseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TubeShapeTests(unittest.TestCase):
+    """View sizes (mm) taken from real tickets."""
+
+    def views(self, **sizes):
+        return {f"P_{view}.dxf": rect(w, h, header=MM) for view, (w, h) in sizes.items()}
+
+    def test_a_1x1_spacer_is_a_tube(self):
+        from attachments import looks_like_tube
+        files = self.views(FRONT=(63.5, 25.4), RIGHT=(25.4, 25.4), TOP=(63.5, 25.4))
+        self.assertTrue(looks_like_tube(files, 0.125))
+
+    def test_a_chassis_tube_without_tube_in_its_title_is_a_tube(self):
+        from attachments import looks_like_tube
+        files = self.views(BACK=(495.3, 50.8), FRONT=(459.74, 50.8), RIGHT=(24.653, 50.8), TOP=(507.083, 50.8))
+        self.assertTrue(looks_like_tube(files, 0.125))
+
+    def test_a_plate_exported_as_views_is_not(self):
+        from attachments import looks_like_tube
+        files = self.views(TOP=(254, 152), FRONT=(254, 3.175), RIGHT=(152, 3.175))
+        self.assertFalse(looks_like_tube(files, 0.125))
+
+    def test_a_thick_wood_plate_is_not(self):
+        from attachments import looks_like_tube
+        files = self.views(TOP=(270, 254), FRONT=(270, 12.7), RIGHT=(254, 12.7))
+        self.assertFalse(looks_like_tube(files, 0.5))
+
+    def test_one_view_or_a_plain_profile_decides_nothing(self):
+        from attachments import looks_like_tube
+        self.assertFalse(looks_like_tube(self.views(TOP=(63.5, 25.4)), 0.125))
+        self.assertFalse(looks_like_tube({"P.dxf": rect(63.5, 25.4, header=MM), "Q.dxf": rect(25.4, 25.4, header=MM)}, 0.125))

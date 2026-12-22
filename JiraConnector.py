@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 import time
 import requests
 import json
-from attachments import DXF_NAME, STEP_NAME, choose_part, choose_picture, current_attachments
+from attachments import DXF_NAME, STEP_NAME, VIEW_NAME, choose_part, choose_picture, current_attachments, looks_like_tube
 from done import closest_user, done_tickets
 
 
@@ -185,7 +185,8 @@ def handlePostgresParts(Name, Epic, Ticket, Quantity, category_id, attachment):
     return False
 
 
-def cleanUpOldParts(issue_keys: set[str]):
+def cleanUpOldParts(issue_keys: set[str], tube_tickets: set[str] = frozenset()):
+    """Delete parts whose ticket left the queue, and plate parts of tickets that are box tubes."""
     if not issue_keys:
         print("No JIRA issues returned; skipping cleanup to avoid deleting everything.")
         return
@@ -209,7 +210,10 @@ def cleanUpOldParts(issue_keys: set[str]):
         if not isinstance(parts, list):
             parts = []
         for part in parts:
-            if part.get("ticket") not in issue_keys:
+            ticket = part.get("ticket")
+            if ticket not in issue_keys or ticket in tube_tickets:
+                if ticket in tube_tickets and ticket in issue_keys:
+                    print(f"{ticket}: is a box tube; removing its plate part {part.get('id')}")
                 deleted_parts.append(part)
                 session.delete(f"{BASE_URL}/api/parts/{part['id']}")
         if len(parts) == 0:
@@ -697,6 +701,34 @@ def moveFinishedTicket(issue, deleted_by):
             print(f"{issue.key}: couldn't assign {who}: {exc}")
 
 
+# (ticket, its view DXFs' attachment ids, thickness) -> whether those views show a tube.
+# The views are only downloaded again when the ticket's files change.
+_tube_shapes = {}
+
+
+def ticketType(issue, Name):
+    """ "box_tube" or "part". A title naming a tube decides it; otherwise the
+    ticket's view DXFs do: a plate is sheet-thin edge-on, a tube never is."""
+    if Name and "tube" in Name.lower():
+        return "box_tube"
+    attachments, _ = current_attachments(Name, issue.get_field("attachment") or [])
+    views = sorted((a for a in attachments if VIEW_NAME.match(a.filename or "")), key=lambda a: a.filename)
+    if len(views) < 2:
+        return "part"
+    thickness = safe_positive_float(str(issue.get_field("customfield_10207")))
+    key = (issue.key, tuple(str(getattr(a, "id", a.filename)) for a in views), thickness)
+    if key not in _tube_shapes:
+        try:
+            files = {a.filename: a.get() for a in views}
+        except Exception as exc:
+            print(f"Could not read view DXFs on {issue.key}: {exc}")
+            return "part"
+        _tube_shapes[key] = looks_like_tube(files, thickness)
+        if _tube_shapes[key]:
+            print(f"{issue.key}: its drawings show a tube; treating it as a box tube")
+    return "box_tube" if _tube_shapes[key] else "part"
+
+
 def ticketPartFile(issue, draft_type):
     """(file to upload, other DXFs passed over): STEP for box tubes; STEP or DXF for parts."""
     attachments, note = current_attachments(issue.get_field("summary"), issue.get_field("attachment") or [])
@@ -768,6 +800,7 @@ def processJiraIssues():
             moveFinishedTicket(issue, finished[issue.key])
 
     processed = 0
+    tube_tickets = set()
     for issue in issues:
         Ticket = issue.key
         if Ticket in finished:
@@ -775,7 +808,9 @@ def processJiraIssues():
         Name = issue.get_field("summary")
         if isinstance(Name, str):
             Name = Name.strip()
-        draft_type = "box_tube" if Name and "tube" in Name.lower() else "part"
+        draft_type = ticketType(issue, Name)
+        if draft_type == "box_tube":
+            tube_tickets.add(Ticket)
         attachment, skipped_dxfs = ticketPartFile(issue, draft_type)
 
         Epic = None
@@ -875,7 +910,7 @@ def processJiraIssues():
             processed += 1
 
     print(f"Finished processing issues. {processed} processed.")
-    cleanUpOldParts(issue_keys)
+    cleanUpOldParts(issue_keys, tube_tickets)
     cleanUpOldBoxTubes(issue_keys)
     cleanUpOldDrafts(issue_keys, drafts, issue_prefixes)
     if issue_count == 0 and consecutive_empty_jira_passes >= EMPTY_JIRA_PASS_THRESHOLD:

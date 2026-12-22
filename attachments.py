@@ -236,24 +236,63 @@ def choose_part_files(files):
 PICTURE_NAME = re.compile(r"\.(png|jpe?g|webp)$", re.I)
 PICTURE_TYPES = ("image/png", "image/jpeg", "image/webp")
 MAX_PICTURE_BYTES = 8 * 1024 * 1024
+# Drawing sheets exported beside the render: "<PN>_drawing_FRONT.png", "<PN>_drawings.png".
+DRAWING_PICTURE = re.compile(r"[_-]drawings?(?:[_.-]|$)", re.I)
 
 
 def choose_picture(summary, attachments):
     """The ticket's picture for its AutoCAM card, or None.
 
     Any PNG, JPEG or WebP attachment of at most 8 MB, including ones pasted
-    into the ticket (named like image-20250101-120000.png). One named with the
-    ticket's part number wins; otherwise the newest.
+    into the ticket (named like image-20250101-120000.png). The CAD export
+    attaches a render named exactly for the part ("<PN>.png") beside its
+    drawing views ("<PN>_drawing_FRONT.png"): the render wins, drawings are
+    never used. Otherwise one named with the part number, else the newest.
     """
     pictures = [
         a
         for a in attachments
         if (PICTURE_NAME.search(a.filename or "") or getattr(a, "mimeType", None) in PICTURE_TYPES)
         and (getattr(a, "size", None) or 0) <= MAX_PICTURE_BYTES
+        and not DRAWING_PICTURE.search(a.filename or "")
     ]
     if not pictures:
         return None
     wanted = part_number(summary)
-    named = [a for a in pictures if wanted and part_number(a.filename) == wanted]
     newest = lambda a: str(getattr(a, "created", "") or "")
-    return max(named or pictures, key=newest)
+    render = [a for a in pictures if wanted and PICTURE_NAME.sub("", a.filename or "").upper() == wanted]
+    named = [a for a in pictures if wanted and part_number(a.filename) == wanted]
+    return max(render or named or pictures, key=newest)
+
+
+# A plate seen edge-on is only as thick as its sheet; a box tube is at least
+# this wide (inches) from every side.
+MIN_TUBE_SECTION = 0.5
+
+
+def view_widths(files):
+    """Each view DXF's narrower side in inches, for {filename: bytes} of _FRONT/_TOP/... views."""
+    widths = []
+    for name, content in files.items():
+        if not VIEW_NAME.match(name):
+            continue
+        width, height = outline_extents(content)
+        if width <= 0 or height <= 0:
+            continue
+        widths.append(min(width, height) * inches_per_unit(content, max(width, height)))
+    return widths
+
+
+def looks_like_tube(files, thickness=None):
+    """True when a ticket's view DXFs show a tube, not a flat plate.
+
+    The CAD export attaches views of every part. A plate's edge views are thin
+    strips its sheet thickness wide; a tube is at least half an inch across
+    from every side, well over the wall thickness in its Thickness field.
+    """
+    widths = view_widths(files)
+    if len(widths) < 2:
+        return False
+    thinnest = min(widths)
+    limit = max(MIN_TUBE_SECTION, 3 * thickness) if thickness else MIN_TUBE_SECTION
+    return thinnest >= limit

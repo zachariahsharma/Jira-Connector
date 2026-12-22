@@ -33,6 +33,27 @@ class ChoosePicture(unittest.TestCase):
         self.assertEqual(choose_picture("VR27P-9999A Other tube", files).filename, "image-20261210-100000.png")
 
 
+class RenderNotDrawing(unittest.TestCase):
+    def test_takes_the_render_over_the_drawing_views(self):
+        same = "2026-12-18T02:31"
+        files = [
+            att("VR26P-2006A_drawing_FRONT.png", created=same),
+            att("VR26P-2006A_drawing_RIGHT.png", created=same),
+            att("VR26P-2006A_drawing_TOP.png", created=same),
+            att("VR26P-2006A.png", created=same),
+            att("VR26P-2006A.step", created=same),
+        ]
+        self.assertEqual(choose_picture('VR26P-2006A Tube 2"x1"x22"', files).filename, "VR26P-2006A.png")
+
+    def test_never_uses_a_drawing(self):
+        files = [att("VR26P-2006A_drawing_FRONT.png"), att("VR26P-2006A_drawings.png")]
+        self.assertIsNone(choose_picture("VR26P-2006A Tube", files))
+
+    def test_the_render_beats_a_newer_picture(self):
+        files = [att("VR26P-2006A.png", created="2026-12-01"), att("image-20261210-100000.png", created="2026-12-10")]
+        self.assertEqual(choose_picture("VR26P-2006A Tube", files).filename, "VR26P-2006A.png")
+
+
 class Response(NS):
     def close(self):
         pass
